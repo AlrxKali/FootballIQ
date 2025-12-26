@@ -1,6 +1,6 @@
 import argparse
 from enum import Enum
-from typing import Iterator, List
+from typing import Callable, Iterator, List, Optional, Tuple
 
 import os
 import cv2
@@ -30,6 +30,9 @@ STRIDE = 60
 CONFIG = SoccerPitchConfiguration()
 
 COLORS = ['#FF1493', '#00BFFF', '#FF6347', '#FFD700']
+BALL_RADAR_FACE_COLOR = sv.Color.from_hex('#FFFFFF')
+BALL_RADAR_EDGE_COLOR = sv.Color.from_hex('#000000')
+BALL_RADAR_RADIUS = 10
 VERTEX_LABEL_ANNOTATOR = sv.VertexLabelAnnotator(
     color=[sv.Color.from_hex(color) for color in CONFIG.colors],
     text_color=sv.Color.from_hex('#FFFFFF'),
@@ -132,6 +135,28 @@ def get_crops(frame: np.ndarray, detections: sv.Detections) -> List[np.ndarray]:
     return [sv.crop_image(frame, xyxy) for xyxy in detections.xyxy]
 
 
+def build_inference_slicer(
+    callback: "Callable[[np.ndarray], sv.Detections]",
+    slice_wh: Tuple[int, int],
+    overlap_filter: sv.OverlapFilter
+) -> sv.InferenceSlicer:
+    """
+    Build an InferenceSlicer compatible with older/newer supervision versions.
+    """
+    try:
+        return sv.InferenceSlicer(
+            callback=callback,
+            overlap_filter_strategy=overlap_filter,
+            slice_wh=slice_wh,
+        )
+    except TypeError:
+        return sv.InferenceSlicer(
+            callback=callback,
+            overlap_filter=overlap_filter,
+            slice_wh=slice_wh,
+        )
+
+
 def resolve_goalkeepers_team_id(
     players: sv.Detections,
     players_team_id: np.array,
@@ -168,7 +193,8 @@ def resolve_goalkeepers_team_id(
 def render_radar(
     detections: sv.Detections,
     keypoints: sv.KeyPoints,
-    color_lookup: np.ndarray
+    color_lookup: np.ndarray,
+    ball_detections: Optional[sv.Detections] = None
 ) -> np.ndarray:
     mask = (keypoints.xy[0][:, 0] > 1) & (keypoints.xy[0][:, 1] > 1)
     transformer = ViewTransformer(
@@ -191,6 +217,18 @@ def render_radar(
     radar = draw_points_on_pitch(
         config=CONFIG, xy=transformed_xy[color_lookup == 3],
         face_color=sv.Color.from_hex(COLORS[3]), radius=20, pitch=radar)
+    if ball_detections is not None and len(ball_detections) > 0:
+        ball_xy = ball_detections.get_anchors_coordinates(
+            anchor=sv.Position.BOTTOM_CENTER)
+        ball_xy = transformer.transform_points(points=ball_xy)
+        radar = draw_points_on_pitch(
+            config=CONFIG,
+            xy=ball_xy,
+            face_color=BALL_RADAR_FACE_COLOR,
+            edge_color=BALL_RADAR_EDGE_COLOR,
+            radius=BALL_RADAR_RADIUS,
+            pitch=radar
+        )
     return radar
 
 
@@ -260,9 +298,9 @@ def run_ball_detection(source_video_path: str, device: str) -> Iterator[np.ndarr
         result = ball_detection_model(image_slice, imgsz=640, verbose=False)[0]
         return sv.Detections.from_ultralytics(result)
 
-    slicer = sv.InferenceSlicer(
+    slicer = build_inference_slicer(
         callback=callback,
-        overlap_filter_strategy=sv.OverlapFilter.NONE,
+        overlap_filter=sv.OverlapFilter.NONE,
         slice_wh=(640, 640),
     )
 
@@ -362,6 +400,7 @@ def run_team_classification(source_video_path: str, device: str) -> Iterator[np.
 def run_radar(source_video_path: str, device: str) -> Iterator[np.ndarray]:
     player_detection_model = YOLO(PLAYER_DETECTION_MODEL_PATH).to(device=device)
     pitch_detection_model = YOLO(PITCH_DETECTION_MODEL_PATH).to(device=device)
+    ball_detection_model = YOLO(BALL_DETECTION_MODEL_PATH).to(device=device)
     frame_generator = sv.get_video_frames_generator(
         source_path=source_video_path, stride=STRIDE)
 
@@ -373,6 +412,18 @@ def run_radar(source_video_path: str, device: str) -> Iterator[np.ndarray]:
 
     team_classifier = TeamClassifier(device=device)
     team_classifier.fit(crops)
+
+    ball_tracker = BallTracker(buffer_size=20)
+
+    def ball_callback(image_slice: np.ndarray) -> sv.Detections:
+        result = ball_detection_model(image_slice, imgsz=640, verbose=False)[0]
+        return sv.Detections.from_ultralytics(result)
+
+    ball_slicer = build_inference_slicer(
+        callback=ball_callback,
+        overlap_filter=sv.OverlapFilter.NONE,
+        slice_wh=(640, 640),
+    )
 
     frame_generator = sv.get_video_frames_generator(source_path=source_video_path)
     tracker = sv.ByteTrack(minimum_consecutive_frames=3)
@@ -400,8 +451,14 @@ def run_radar(source_video_path: str, device: str) -> Iterator[np.ndarray]:
             [REFEREE_CLASS_ID] * len(referees)
         )
 
+        ball_detections = ball_slicer(frame).with_nms(threshold=0.1)
+        if len(ball_detections) > 0:
+            ball_mask = ball_detections.class_id == BALL_CLASS_ID
+            ball_detections = ball_detections[ball_mask]
+        ball_detections = ball_tracker.update(ball_detections)
+
         h, w, _ = frame.shape
-        radar = render_radar(detections, keypoints, color_lookup)
+        radar = render_radar(detections, keypoints, color_lookup, ball_detections)
         radar = sv.resize_image(radar, (w, h))
         yield radar
 
